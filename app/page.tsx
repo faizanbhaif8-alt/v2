@@ -1,0 +1,242 @@
+'use client';
+
+import React, { useState, useEffect } from 'react';
+import { motion } from 'framer-motion';
+import Navbar from './components/Navbar';
+import Sidebar from './components/Sidebar';
+import ChatInterface from './components/ChatInterface';
+import { Project, Message, FileStructure } from '@/types';
+import { AIService } from '@/lib/ai-service';
+import { GitHubService } from '@/lib/github';
+import { ProjectStorage } from '@/lib/project-storage';
+import { v4 as uuidv4 } from 'uuid';
+
+export default function Home() {
+  const [darkMode, setDarkMode] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [currentProject, setCurrentProject] = useState<Project | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [githubToken, setGithubToken] = useState<string>('');
+  const [githubConnected, setGithubConnected] = useState(false);
+
+  const aiService = AIService.getInstance();
+
+  useEffect(() => {
+    // Load projects from storage
+    const loadedProjects = ProjectStorage.getAllProjects();
+    setProjects(loadedProjects);
+    
+    // Check for saved theme preference
+    const savedTheme = localStorage.getItem('theme');
+    if (savedTheme === 'dark' || (!savedTheme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+      setDarkMode(true);
+      document.documentElement.classList.add('dark');
+    }
+
+    // Check for GitHub token
+    const savedToken = localStorage.getItem('github_token');
+    if (savedToken) {
+      setGithubToken(savedToken);
+      setGithubConnected(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (darkMode) {
+      document.documentElement.classList.add('dark');
+      localStorage.setItem('theme', 'dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+      localStorage.setItem('theme', 'light');
+    }
+  }, [darkMode]);
+
+  const handleNewProject = () => {
+    const newProject: Project = {
+      id: uuidv4(),
+      name: `Project ${projects.length + 1}`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      messages: [],
+      files: [],
+      versions: [],
+    };
+    
+    ProjectStorage.saveProject(newProject);
+    setProjects([...projects, newProject]);
+    setCurrentProject(newProject);
+  };
+
+  const handleSelectProject = (project: Project) => {
+    setCurrentProject(project);
+  };
+
+  const handleDeleteProject = (id: string) => {
+    ProjectStorage.deleteProject(id);
+    setProjects(projects.filter(p => p.id !== id));
+    if (currentProject?.id === id) {
+      setCurrentProject(null);
+    }
+  };
+
+  const handleSendMessage = async (content: string) => {
+    if (!currentProject) {
+      handleNewProject();
+      return;
+    }
+
+    const userMessage: Message = {
+      id: uuidv4(),
+      role: 'user',
+      content,
+      timestamp: new Date(),
+    };
+
+    const updatedProject = {
+      ...currentProject,
+      messages: [...currentProject.messages, userMessage],
+    };
+    
+    setCurrentProject(updatedProject);
+    ProjectStorage.saveProject(updatedProject);
+
+    setIsGenerating(true);
+
+    try {
+      const response = await aiService.generateCode(content, currentProject.files);
+      
+      const assistantMessage: Message = {
+        id: uuidv4(),
+        role: 'assistant',
+        content: response.content,
+        timestamp: new Date(),
+        files: response.files,
+      };
+
+      const finalProject = {
+        ...updatedProject,
+        messages: [...updatedProject.messages, assistantMessage],
+        files: response.files || updatedProject.files,
+        updatedAt: new Date(),
+      };
+
+      setCurrentProject(finalProject);
+      ProjectStorage.saveProject(finalProject);
+      
+      // Create version after AI response
+      if (response.files) {
+        ProjectStorage.createVersion(
+          finalProject.id,
+          `Generated from: ${content.substring(0, 50)}...`,
+          response.files
+        );
+      }
+    } catch (error) {
+      console.error('Error generating response:', error);
+      
+      const errorMessage: Message = {
+        id: uuidv4(),
+        role: 'assistant',
+        content: 'Sorry, I encountered an error. Please try again or visit DeepSeek official chat.',
+        timestamp: new Date(),
+      };
+      
+      const finalProject = {
+        ...updatedProject,
+        messages: [...updatedProject.messages, errorMessage],
+        updatedAt: new Date(),
+      };
+      
+      setCurrentProject(finalProject);
+      ProjectStorage.saveProject(finalProject);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleGenerateAndPush = async () => {
+    if (!currentProject || !githubToken || !currentProject.files.length) {
+      alert('Please connect GitHub and generate some code first');
+      return;
+    }
+
+    setIsGenerating(true);
+
+    try {
+      const githubService = new GitHubService(githubToken);
+      const repoName = `ai-generated-${Date.now()}`;
+      
+      await githubService.createRepository(repoName, 'Generated by AI Code Assistant');
+      const commitHash = await githubService.pushFiles(
+        repoName,
+        currentProject.files,
+        'Initial commit from AI Assistant'
+      );
+
+      const updatedProject = {
+        ...currentProject,
+        githubRepo: repoName,
+        updatedAt: new Date(),
+      };
+
+      setCurrentProject(updatedProject);
+      ProjectStorage.saveProject(updatedProject);
+
+      alert(`Successfully pushed to GitHub!\nRepository: ${repoName}\nCommit: ${commitHash}`);
+    } catch (error) {
+      console.error('GitHub push error:', error);
+      alert('Failed to push to GitHub. Please check your token and try again.');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  return (
+    <div className={`min-h-screen gradient-bg ${darkMode ? 'dark' : ''}`}>
+      <Navbar darkMode={darkMode} toggleDarkMode={() => setDarkMode(!darkMode)} />
+      
+      <div className="flex">
+        <Sidebar
+          projects={projects}
+          currentProject={currentProject}
+          onSelectProject={handleSelectProject}
+          onNewProject={handleNewProject}
+          onDeleteProject={handleDeleteProject}
+        />
+        
+        <main className="flex-1 h-[calc(100vh-73px)]">
+          {currentProject ? (
+            <ChatInterface
+              messages={currentProject.messages}
+              onSendMessage={handleSendMessage}
+              onGenerateAndPush={handleGenerateAndPush}
+              isGenerating={isGenerating}
+              githubConnected={githubConnected}
+            />
+          ) : (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              className="h-full flex items-center justify-center"
+            >
+              <div className="text-center glass rounded-2xl p-12 max-w-2xl">
+                <h2 className="text-3xl font-bold mb-4 bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
+                  Welcome to AI Code Assistant
+                </h2>
+                <p className="text-gray-600 dark:text-gray-400 mb-8">
+                  Start by creating a new project or select an existing one from the sidebar
+                </p>
+                <button
+                  onClick={handleNewProject}
+                  className="px-8 py-4 bg-gradient-to-r from-blue-500 to-purple-600 text-white rounded-xl font-semibold hover:shadow-lg transition-all"
+                >
+                  Create New Project
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
